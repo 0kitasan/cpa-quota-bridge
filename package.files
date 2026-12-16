@@ -1,0 +1,13 @@
+.gitignore
+README.md
+cc-switch.js
+examples/config.json
+examples/response.example.json
+logrotate/cpa-quota-activity
+nginx/activity.conf
+nginx/site.conf
+package.files
+refresh.py
+systemd/cpa-quota-bridge.service
+systemd/cpa-quota-bridge.timer
+test_refresh.py

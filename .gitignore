@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+*.tar.gz
+*.sha256
+*.log
+*.bak
+.env*
+credentials
+account-hmac-secret
+config.json
+!examples/config.json
+state.json
+quota.json

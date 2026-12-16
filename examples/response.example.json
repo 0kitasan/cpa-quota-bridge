@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "generated_at": 1893456000,
+  "activity": "idle",
+  "refresh_interval_seconds": null,
+  "activity_log_limited": false,
+  "query_status": "ok",
+  "accounts": [
+    {
+      "id": "acct-000000000000000000000001",
+      "windows": {
+        "five_hour": {"status":"ok","query_failed":false,"cache_expired":false,"used_percent":27,"remaining_percent":73,"reset_at":1893470400,"last_success_at":1893455700},
+        "weekly": {"status":"cache_expired","query_failed":false,"cache_expired":true,"used_percent":null,"remaining_percent":null,"reset_at":1893455900,"last_success_at":1893455700}
+      }
+    }
+  ]
+}

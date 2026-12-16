@@ -1,0 +1,16 @@
+{
+  "cpa_port": 8317,
+  "activity_log": "/var/log/nginx/cpa-quota-activity",
+  "state_dir": "/var/lib/cliproxyapi-quota",
+  "nginx_group": "www-data",
+  "high_window": 600,
+  "high_threshold": 20,
+  "idle_window": 1800,
+  "high_interval": 300,
+  "low_interval": 900,
+  "retry_base": 300,
+  "retry_max": 3600,
+  "network_timeout": 8,
+  "run_budget": 60,
+  "log_read_limit": 4194304
+}

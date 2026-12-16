@@ -1,0 +1,14 @@
+/var/log/nginx/cpa-quota-activity {
+    daily
+    maxsize 4M
+    rotate 4
+    missingok
+    notifempty
+    nocompress
+    create 0600 root root
+    postrotate
+        if systemctl is-active --quiet nginx.service; then
+            systemctl kill --kill-who=main --signal=USR1 nginx.service
+        fi
+    endscript
+}

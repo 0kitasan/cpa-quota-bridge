@@ -1,88 +1,76 @@
-# cpa-quota-bridge
+# CPA Quota Bridge
 
-把 CPA 的 Codex 订阅额度渲染成受 CPA API Key 保护的静态 JSON，供 CC Switch 读取。无需额外依赖、常驻服务、容器或数据库。依赖 Linux、Python 3.9+、systemd、带 http_auth_request_module 的 Nginx、logrotate 和启用了本机管理接口的 CPA。源码核对基准：CPA v8.1.28 `d5c7cba`（`server_routes.go`、`management/api_tools.go`、`management/auth_files.go`）、官方管理面板 `dab02725`（`src/features/quota/providers/codex/data.ts`）、CC Switch `b19e77be`（`src-tauri/src/usage_script.rs`、中文用量查询文档）。
+在 **CC Switch** 里直接查看 CLIProxyAPI（CPA）上各个 Codex 账号的 **5 小时和每周剩余额度**、重置时间及最后更新时间。显示的是上游订阅额度，不是按 Token 消耗推算的余额。
 
-## 原理与限制
+[复制 Agent 部署提示词](#agent-deploy) · [手动安装与回滚](docs/deployment.md) · [CC Switch 脚本](cc-switch.js) · [示例响应](examples/response.example.json)
 
-- 脚本仅连回环 CPA：GET `auth-files` 获取 Codex 账号元数据，然后通过 POST `api-call` 让 CPA 将 `$TOKEN$` 替换为上游凭据，读取 WHAM usage。桥接不打开 OAuth 文件，不复制 OAuth Token；已解析的账号 ID 仅用于组装请求头，不写盘。`auth_index` 用私有 HMAC 种子生成稳定匿名 ID；重新导入账号或更换种子可能改变编号。
-- HTTPS GET `/v1/quota/codex` 先经内部子请求调用本机 `/v1/models` 验证 Bearer Key，再读取静态文件。请求隔离，不触发管理 API 或推理；任一有效设备 Key 均可看所有已启用 Codex 账号的匿名额度。拒绝时不返回缓存。
-- timer 每五分钟评估；近 10 分钟完成的成功请求至少 20 次则 5 分钟一查，未达高频但近 30 分钟有活动则 15 分钟一查，否则暂停。首次查询、缓存缺失或重新检测到活动时刷新；自动恢复遵守失败退避，手动 `--force` 可绕过。退避从 5 分钟指数增长至 60 分钟，在活跃时评估重试。超出单次预算的未尝试账号后续分批处理。
-- Nginx 先筛选推理 POST 路径和 2xx，再只写 `$msec`。SSE 在连接结束时才记一条，2xx 不保证流内生成成功；`GET /v1/responses`、`GET /backend-api/codex/responses` 等 WebSocket 的帧不可从 HTTP access log 观察，101 不计。纯 WS 使用可能显示空闲。可在客户端支持时改用 HTTP/SSE、手动刷新，或另接上游应用完成事件；不自动改固定轮询，也不解密或记录帧。
-- 活动日志按 inode/offset 读取，跟踪当前文件和四个未压缩轮转文件。各文件每次最多读 `log_read_limit` 字节；积压截断时响应标记 `activity_log_limited`。轮转频率取决于系统 logrotate 调度，`maxsize` 不是实时硬上限。
-- 时间戳均为 Unix 秒。缺失窗口的数字是 `null`；越过重置时间的旧数字在下次 timer 渲染时清除，CC Switch 同时按当前时间立即抑制过期数字。其他 HTTP 客户端也必须判断 `reset_at`，不要在两次渲染之间把过期数字当当前值。短期查询失败保留未过期的上次成功值，并明确标记，只有真实 100% 已用才是耗尽。只识别 18000 秒和 604800 秒窗口，不拿月度窗口冒充每周。
-
-## 安装（Debian 风格路径，root 执行）
-
-先将实际 CPA HTTPS 站点配置备份到 root-only 的非 Web 目录，保留实际路径。以下假定 Nginx worker 组为 `www-data`；若不同请同步修改配置、`chown`。若 CPA 端口改变，同步修改示例配置和 `nginx/site.conf` 的两个端口；若缓存和日志路径改变，同步修改 Nginx、systemd、logrotate 及配置。
-
-```bash
-install -d -m 0700 /etc/cliproxyapi-quota /var/lib/cliproxyapi-quota/{private,public}
-chmod 0711 /var/lib/cliproxyapi-quota
-chown root:www-data /var/lib/cliproxyapi-quota/public
-chmod 0750 /var/lib/cliproxyapi-quota/public
-install -m 0600 examples/config.json /etc/cliproxyapi-quota/config.json
-(umask 077; set -C; python3 -c 'import secrets; print(secrets.token_hex(32))' > /etc/cliproxyapi-quota/account-hmac-secret)
-install -D -m 0750 refresh.py /usr/local/libexec/cpa-quota-bridge.py
-install -m 0644 systemd/cpa-quota-bridge.{service,timer} /etc/systemd/system/
-install -m 0644 logrotate/cpa-quota-activity /etc/logrotate.d/cpa-quota-activity
-install -m 0600 /dev/null /var/log/nginx/cpa-quota-activity   # 仅首次安装
-install -m 0644 nginx/activity.conf /etc/nginx/conf.d/cpa-quota-activity.conf
-install -m 0644 nginx/site.conf /etc/nginx/snippets/cpa-quota-site.conf
+```text
+Codex 5 小时    剩余 82%    12-17 02:33 重置 · 21:33 更新
+Codex 每周      剩余 64%    12-20 21:23 重置 · 21:33 更新
 ```
 
-用自己信任的 SSH 终端输入现有 CPA 管理密码（不是设备 API Key，也不是 bcrypt 哈希）。本命令从 TTY 无回显读取，不放入 argv、环境或历史；已存在的文件不会覆盖：
+以上为展示示例，时间使用北京时间（UTC+8）。多账号按匿名 ID 排序并标为 A、B 等，账号增删后字母可能变化。
 
-```bash
-sudo /usr/bin/python3 -c 'import getpass,os; os.umask(0o077); p=getpass.getpass("CPA management key: "); assert p and p.isascii(); f=open("/etc/cliproxyapi-quota/credentials","x"); f.write(p+"\n"); f.close()'
+- **轻量运行**：Python 标准库 + systemd 定时任务，复用 Nginx，不新增常驻进程、监听端口或数据库。
+- **按需刷新**：根据模型请求活跃度调整查询频率，空闲时暂停。CC Switch 刷新只读取缓存，不触发上游查询。
+- **凭据分离**：采集器通过本机 CPA 管理接口代调，不直接读取 OAuth 文件。CC Switch 只用现有设备 API Key。
+
+> [!IMPORTANT]
+> **任一有效 CPA 设备 Key 都能查看全部已启用账号的匿名额度。** 这不是按 Key 隔离的用量统计，也不是独立的只读密钥。如果你向互不信任的用户分发 Key，请勿直接开放此接口。
+
+<a id="agent-deploy"></a>
+## 用 Agent 部署
+
+适用于已有 CPA 和 Nginx HTTPS 站点的 Linux 服务器。需要 Python 3.9+、systemd、logrotate、Nginx `http_auth_request_module` 及可从本机调用的 CPA 管理接口。
+
+把下面整段复制给能通过 SSH 操作目标服务器的 Agent。只有一个 CPA 站点时无需填写参数。**首次配置管理密码时，请在自己的 SSH 终端输入，不要发给 Agent。**
+
+```text
+请在当前服务器部署 CPA Quota Bridge，让 CC Switch 能读取 Codex 订阅额度。
+仓库：https://github.com/0kitasan/cpa-quota-bridge.git
+
+1. 先只读检查 CPA 版本、回环端口、目标 HTTPS 站点、管理接口隔离、/v1/models 鉴权、Nginx auth_request 模块、Python 3.9+、systemd 和 logrotate。确认所有有效设备 Key 均可查看全部匿名额度这一权限范围适合当前环境。若站点不唯一、权限范围不明确、依赖缺失或配置冲突，暂停并向我确认；不要升级 CPA 或修改无关服务。
+2. 获取仓库，记录提交 SHA，审阅 README.md、docs/deployment.md、代码和模板，运行离线测试。条件满足后直接按该提交部署，不另写采集程序。若已安装，检查差异；相同则只验收，升级需先征得确认。备份所有待改文件到非 Web 的 root 私有目录，记录新增文件和原服务状态。
+3. 按实际端口、路径和 Nginx worker 组调整部署副本。保留现有凭据、HMAC 种子、状态和日志。缺少管理密码时，提供文档中的本机无回显录入命令，等我在独立 SSH 终端完成后继续。不要读取或输出凭据内容，不索要明文密钥，不将密钥写入命令参数、日志、仓库或聊天。
+4. 先运行一次本地采集，核实有效额度窗口，再接入 Nginx。仅为目标站点增加时间戳活动日志及精确匹配的 GET /v1/quota/codex；保留内部 /v1/models 鉴权，不暴露管理接口、私有文件或强制刷新入口。nginx -t 通过后平滑重载，启用 timer。
+5. 按部署文档验收鉴权、缓存、定时器和原有 API。未经许可不发起计费推理。若不能安全使用有效设备 Key，由我在 CC Switch 完成正向测试。安全检查失败立即回滚本次变更，不覆盖无关修改。
+6. 返回实际提交 SHA、接口地址、备份位置、已验证和待验证项、维护及回滚命令，以及该提交的 cc-switch.js 链接和填写方式。不要把未测试项报告为成功。
 ```
 
-将 `include /etc/nginx/snippets/cpa-quota-site.conf;` 放在 CPA HTTPS `server` 内，替换该站点原有的 `access_log off;`，不要加到别的站点。确认未另设可读取缓存目录的 root/alias；不要启用 auth 子请求 debug 日志。执行：
+## 配置 CC Switch
 
-```bash
-nginx -t && systemctl reload nginx
-systemctl daemon-reload
-systemctl start cpa-quota-bridge.service
-systemctl enable --now cpa-quota-bridge.timer
+1. 打开对应 CPA 供应商的「用量查询」，选择自定义脚本。
+2. 将部署版本的 [cc-switch.js](cc-switch.js) **完整内容**粘贴进去。保留 `{{baseUrl}}` 和 `{{apiKey}}`，不要手动替换为真实密钥。
+3. 建议自动查询间隔设为 **5 分钟**。测试脚本，核对两个窗口后保存。
+
+供应商地址可填 `https://cpa.example.com` 或 `https://cpa.example.com/v1`，末尾斜杠可省略。脚本会请求 `GET /v1/quota/codex`，无需把供应商地址改成额度接口。
+
+## 什么时候刷新？
+
+systemd 每 5 分钟检查一次活动日志。首次部署、缓存丢失或从空闲恢复时会尝试采集；恢复使用要等到下一次检测，且受失败退避限制。
+
+| 活跃度 | 默认条件 | 上游查询间隔 |
+| --- | --- | --- |
+| 高频 | 近 10 分钟至少 20 次符合条件的请求 | 5 分钟 |
+| 低频 | 近 30 分钟有请求，但未达到高频 | 15 分钟 |
+| 空闲 | 近 30 分钟没有请求 | 暂停 |
+
+**页面刚刷新不代表额度刚采集。** 以每行的更新时间为准。查询失败时可显示未过期的上次成功值和失败提示；越过重置时间后隐藏旧百分比，而不是显示 0% 或 100%。失败重试从 5 分钟逐步退避，最长 60 分钟。
+
+活动日志只记录[指定推理路径](nginx/activity.conf)上返回 2xx 的 POST 完成时间，不记录 IP、密钥或正文。SSE 结束后才计数，2xx 也不代表流内一定成功。**纯 WebSocket 流量可能被误判为空闲**，此时可按[维护指南](docs/deployment.md)手动刷新。
+
+## 工作原理
+
+```text
+CC Switch ──设备 Key──▶ Nginx ──鉴权──▶ CPA /v1/models
+                          │
+                       鉴权通过后读取
+                          ▼
+                       quota.json ◀──原子写入── Python 定时任务
+                                                  │
+                                       本机 CPA 管理接口代调上游
 ```
 
-服务运行身份为 root，systemd 限制写入状态目录、联网到 loopback；凭据目录和私有状态目录 `0700`，凭据、种子和状态 `0600`，缓存目录 `0750 root:www-data`、JSON `0640 root:www-data`。不要把项目、备份或缓存目录置于站点文档根中。
+[采集器](refresh.py)通过 `auth-files` 获取账号元数据，以 `auth_index` 调用 `api-call`。静态响应只含匿名账号标识、额度窗口和状态信息。配置项见 [config.json](examples/config.json)，接口示例见 [response.example.json](examples/response.example.json)。
 
-## 参数和维护
-
-`examples/config.json` 为运行配置示例。`cpa_port`、`nginx_group`、`activity_log`、`state_dir` 分别控制 CPA 端口、缓存读权限组、日志和状态目录。`high_window`、`high_threshold`、`idle_window` 定义活动分类，`high_interval`、`low_interval` 控制查询节奏，推荐使用 timer 五分钟节拍的整数倍。`retry_base`、`retry_max` 定义退避；`network_timeout`、`run_budget` 定义网络与软执行限制，systemd `TimeoutStartSec` 是额外硬限制。数值时间参数单位均为秒。
-
-```bash
-systemctl list-timers cpa-quota-bridge.timer --no-pager
-journalctl -u cpa-quota-bridge.service -n 30 --no-pager
-sudo systemctl start cpa-quota-bridge.service  # 正常按策略评估
-sudo /usr/bin/python3 -I /usr/local/libexec/cpa-quota-bridge.py --force  # 一次真实查询
-sudo logrotate --debug /etc/logrotate.conf     # 只读检查，无轮转
-PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v  # 模拟测试，无网络
-```
-
-并发时第二次运行直接退出；等当前执行结束再手动刷新。没有账号时看 `no_accounts`，凭据未放置时看 `credentials_missing`，管理认证错误看 journal（只输出状态码）。检查静态结果可用 `sudo python3 -m json.tool /var/lib/cliproxyapi-quota/public/quota.json`。避免反复手动刷新；有效 Key 应返回 200 与 `Cache-Control: no-store`，错误 Key 不得返回缓存。若业务主要用 WS，不应把无活动解释为没有推理。
-
-CC Switch 在对应供应商的「用量查询」选择自定义，粘贴 `cc-switch.js`，沿用 `{{baseUrl}}`、`{{apiKey}}`，建议自动刷新 5 分钟。`examples/response.example.json` 仅为合成数据，不是在线账号响应。
-
-- 单账号套餐名为「Codex 5 小时」和「Codex 每周」。多账号按稳定匿名 ID 排序后显示「Codex 5 小时 A」「Codex 每周 A」「Codex 5 小时 B」「Codex 每周 B」等，不显示 ID；响应顺序变化不会影响字母，账号增删或匿名 ID 变化时可能重新分配。
-- 时间按北京时间（固定 UTC+8）展示。重置始终显示 `MM-DD HH:mm`；最后成功更新时间与当前北京时间同日时显示 `HH:mm`，否则显示 `MM-DD HH:mm`。例如 `12-17 02:33 重置 · 21:33 更新 · 空闲`。
-- 正常活跃时不追加状态。未过期的上次成功值可与「查询失败」同时显示；缓存过期或缺少必要字段时不显示百分比进度条。
-
-## 卸载与回滚
-
-先停本项目 timer/service。把备份复制回实际站点配置路径；如果部署后另有站点改动，则只还原本项目的 include/日志指令，不覆盖后续改动。确认 `nginx -t` 通过再 reload。用 `set -e` 或逐行执行并检查结果；替换下例的站点路径及备份占位值。
-
-```bash
-systemctl disable --now cpa-quota-bridge.timer
-systemctl stop cpa-quota-bridge.service
-cp -a /root/backup/cpa-site /etc/nginx/sites-available/cpa-site
-rm -f /etc/nginx/conf.d/cpa-quota-activity.conf /etc/nginx/snippets/cpa-quota-site.conf
-nginx -t && systemctl reload nginx
-# 确认 reload 成功再清理：
-rm -f /etc/systemd/system/cpa-quota-bridge.{service,timer} /usr/local/libexec/cpa-quota-bridge.py /etc/logrotate.d/cpa-quota-activity
-systemctl daemon-reload
-rm -rf /etc/cliproxyapi-quota /var/lib/cliproxyapi-quota
-rm -f /var/log/nginx/cpa-quota-activity{,.1,.2,.3,.4} /var/lib/systemd/timers/stamp-cpa-quota-bridge.timer
-```
-
-最后可选择删除本项目源码和归档；不要删除 CPA OAuth 文件、Compose、TLS 配置或其他服务配置。
+初始源码核对基准：CPA v8.1.28（`d5c7cba`）、CPA 管理面板（`dab02725`）、CC Switch（`b19e77be`）。其他版本请先验证接口和脚本兼容性。

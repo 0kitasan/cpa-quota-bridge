@@ -1,6 +1,7 @@
 .gitignore
 README.md
 cc-switch.js
+docs/deployment.md
 examples/config.json
 examples/response.example.json
 logrotate/cpa-quota-activity
